@@ -8,14 +8,14 @@ plugins {
 
 android {
     namespace = "com.wdtt.client"   
-    compileSdk = 35
+    compileSdk = 36
     
     defaultConfig {
         applicationId = "net.qwdtt.client"
-        minSdk = 28
+        minSdk = 21
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.2.5"
+        versionCode = 23
+        versionName = "1.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
