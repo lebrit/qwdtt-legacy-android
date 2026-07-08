@@ -7,7 +7,7 @@ This repository is based on [SpaceNeuroX/proxy-turn-vk-android](https://github.c
 ## What It Does
 
 - Runs a WireGuard tunnel through the qWDTT Android client.
-- Uses the upstream VKCalls TURN path from qWDTT 1.2.6.
+- Uses the upstream VKCalls TURN path from qWDTT 1.2.7.
 - Includes fallback logic from the original application for VK authentication and CAPTCHA/WebView flows.
 - Supports the native ABI set used by the upstream release: `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
 - Provides a universal APK intended for direct installation from GitHub Releases.
@@ -17,7 +17,7 @@ This repository is based on [SpaceNeuroX/proxy-turn-vk-android](https://github.c
 - Minimum Android version: Android 5.0, API 21.
 - Target Android SDK: API 35.
 - Application package: `net.qwdtt.client`.
-- Release version: `1.2.6`, version code `23`.
+- Release version: `1.2.7`, version code `24`.
 
 Older Android devices may need an updated Android System WebView for VK login and CAPTCHA pages to work correctly.
 
@@ -25,7 +25,7 @@ Older Android devices may need an updated Android System WebView for VK login an
 
 Use the latest APK from the repository Releases page:
 
-- `qwdtt-legacy-android-v1.2.6-android5-release.apk`
+- `qwdtt-legacy-android-v1.2.7-android5-release.apk`
 
 The APK is release-signed and contains native libraries for `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
 
@@ -42,7 +42,7 @@ If Android refuses to update an existing qWDTT installation, uninstall the previ
 
 - `minSdk` lowered from `28` to `21`.
 - `compileSdk` set to `36` for the local build environment.
-- Version metadata aligned with the upstream qWDTT 1.2.6 APK: `versionName 1.2.6`, `versionCode 23`.
+- Version metadata aligned with the upstream qWDTT 1.2.7 APK: `versionName 1.2.7`, `versionCode 24`.
 - GitHub release APK is signed with a dedicated local key for this repository.
 
 No transport rewrite was added. This is still the original qWDTT VK TURN path, not a separate VLESS or Xray client mode.
@@ -51,7 +51,7 @@ No transport rewrite was added. This is still the original qWDTT VK TURN path, n
 
 The Android project builds with Gradle. The native Go client is normally built by `scripts/build-native-libs.sh` and packaged as `libclient.so` for each Android ABI.
 
-For this legacy release, the native libraries were taken from the official qWDTT 1.2.6 universal APK and repackaged into a lower-minSdk Android build.
+For this legacy release, the native libraries were taken from the official qWDTT 1.2.7 universal APK and repackaged into a lower-minSdk Android build.
 
 ## License
 
