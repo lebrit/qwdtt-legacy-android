@@ -6,8 +6,14 @@
 // Packet format:
 //   [RTP Header 12 bytes][ChaCha20-Poly1305 payload+tag][Padding 0-N bytes][PadLen 1 byte]
 //
-// The RTP header fields (SSRC + SeqNum + Timestamp) form the 12-byte AEAD nonce,
-// so no separate nonce prefix is needed.
+// The RTP header fields (SSRC + SeqNum + Timestamp) form the 12-byte AEAD
+// nonce, so no separate nonce prefix is needed. The 12-byte header is the
+// AEAD's associated data.
+//
+// Unwrap still recognizes a 24-byte (base + RFC 8285 one-byte-header
+// extension) variant on receive by checking the X bit — that longer format
+// existed briefly and some deployed servers may still send it — but this
+// client always WRITES the plain 12-byte form.
 
 package main
 
@@ -19,7 +25,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -78,72 +83,25 @@ func normalizeObfsMode(mode string) string {
 	return "audio"
 }
 
-// ─── Per-direction state (sequence + timestamp) ───
+// ─── Per-direction state (sequence + timestamp counters) ───
 
-// ObfsState tracks RTP sequence/timestamp with timing-based steps
-// (closer to real media than a fixed count*960 grid).
+// ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
 type ObfsState struct {
-	mu         sync.Mutex
-	seq        uint16
-	timestamp  uint32
-	lastPacket time.Time
-	count      uint64
+	mu      sync.Mutex
+	initSeq uint16
+	initTs  uint32
+	count   uint64
 }
 
-// NewObfsState creates a state with random initial seq/ts.
+// NewObfsState creates a state with random initial seq/ts and count=0.
 func NewObfsState() *ObfsState {
 	var buf [6]byte
 	rand.Read(buf[:])
 	return &ObfsState{
-		seq:       binary.BigEndian.Uint16(buf[0:2]),
-		timestamp: binary.BigEndian.Uint32(buf[2:6]),
+		initSeq: binary.BigEndian.Uint16(buf[0:2]),
+		initTs:  binary.BigEndian.Uint32(buf[2:6]),
+		count:   0,
 	}
-}
-
-func rtpTimestampStep(elapsed time.Duration, jitter byte) uint32 {
-	samples := int64(elapsed) * 48000 / int64(time.Second)
-	if samples < 120 {
-		samples = 120
-	} else if samples > 2880 {
-		samples = 2880
-	}
-	samples = ((samples + 60) / 120) * 120
-	samples += int64(int(jitter)%3-1) * 120
-	if samples < 120 {
-		samples = 120
-	} else if samples > 2880 {
-		samples = 2880
-	}
-	return uint32(samples)
-}
-
-func rtpSequenceStep(selector byte) uint16 {
-	if selector&0x7F == 0 {
-		return 2 + uint16(selector>>7)
-	}
-	return 1
-}
-
-func (s *ObfsState) nextHeader(now time.Time, jitter, sequenceSelector byte) (uint16, uint32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	seq := s.seq
-	if s.count > 0 {
-		s.timestamp += rtpTimestampStep(now.Sub(s.lastPacket), jitter)
-	}
-	timestamp := s.timestamp
-	s.seq += rtpSequenceStep(sequenceSelector)
-	s.lastPacket = now
-	s.count++
-	return seq, timestamp
-}
-
-func useRTPPadding(selector byte) bool {
-	return selector&0x03 == 0
-}
-
-func useRTPMarker(selector byte) bool {
-	return selector&0x3F == 0
 }
 
 // ─── Nonce derivation ───
@@ -160,9 +118,23 @@ func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
 	return n
 }
 
+// rtpHeaderLenFull is the base 12-byte RTP header plus a one-byte-header RTP
+// extension (RFC 8285) carrying abs-send-time (3 bytes) and
+// transport-wide-cc (2 bytes), padded to a 4-byte boundary — the same shape
+// real WebRTC clients (and VK calls) send on essentially every packet.
+// rtpHeaderLenLegacy is the bare 12-byte header (no extension), for
+// compatibility with servers running before this extension was added.
+const (
+	rtpHeaderLenFull   = 24
+	rtpHeaderLenLegacy = 12
+)
+
 // ─── Wrap (encrypt + add RTP header) ───
 
 // obfsWrapPacket wraps a plaintext payload into an RTP-like packet with authenticated encryption.
+// The output looks like:
+//
+//	[V=2,P=1,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
 func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
 	if len(key) != wrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
@@ -171,32 +143,36 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 		return nil, errors.New("obfs: empty payload")
 	}
 
-	var randomBytes [5]byte
-	if _, err := rand.Read(randomBytes[:]); err != nil {
-		return nil, fmt.Errorf("obfs: random RTP metadata: %w", err)
-	}
-	seq, ts := state.nextHeader(time.Now(), randomBytes[2], randomBytes[4])
+	state.mu.Lock()
+	c := state.count
+	state.count++
+	state.mu.Unlock()
 
+	seq := state.initSeq + uint16(c)
+	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
+
+	// Build nonce from RTP fields
 	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
 
-	padTotal := 0
+	// Determine padding
 	padRand := 0
-	if cfg.PaddingMax > 0 && useRTPPadding(randomBytes[0]) {
-		padRand = int(randomBytes[1]) % cfg.PaddingMax
-		padTotal = padRand + 1
+	if cfg.PaddingMax > 0 {
+		var rndBuf [1]byte
+		rand.Read(rndBuf[:])
+		padRand = int(rndBuf[0]) % cfg.PaddingMax
 	}
+	padTotal := padRand + 1 // +1 for the length byte itself
 
-	outLen := 12 + len(payload) + chacha20poly1305.Overhead + padTotal
+	headerLen := rtpHeaderLenLegacy
+
+	// Allocate output: header + payload + AEAD tag + padTotal
+	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := make([]byte, outLen)
 
-	out[0] = 0x80
-	if padTotal > 0 {
-		out[0] |= 0x20
-	}
+	// RTP Header (12 bytes, no extension).
+	// Byte 0 bit layout: V(2) P(1) X(1) CC(4) — masks 0xC0/0x20/0x10/0x0F.
+	out[0] = 0x80 | 0x20 // V=2, P=1 (padding present), X=0 (no extension)
 	out[1] = cfg.PayloadType & 0x7F
-	if useRTPMarker(randomBytes[3]) {
-		out[1] |= 0x80
-	}
 	binary.BigEndian.PutUint16(out[2:4], seq)
 	binary.BigEndian.PutUint32(out[4:8], ts)
 	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
@@ -205,38 +181,48 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	sealed := aead.Seal(out[12:12], nonce, payload, out[:12])
+	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
 
-	padStart := 12 + len(sealed)
+	// Random padding bytes
+	padStart := headerLen + len(sealed)
 	if padRand > 0 {
-		if _, err := rand.Read(out[padStart : padStart+padRand]); err != nil {
-			return nil, fmt.Errorf("obfs: random padding bytes: %w", err)
-		}
+		rand.Read(out[padStart : padStart+padRand])
 	}
 
-	if padTotal > 0 {
-		out[outLen-1] = byte(padTotal)
-	}
+	// Last byte = total padding count (RFC 3550 §5.1)
+	out[outLen-1] = byte(padTotal)
 
 	return out, nil
 }
 
 // ─── Unwrap (strip RTP header + decrypt) ───
 
-// obfsUnwrapPacket strips the RTP header, removes padding, and decrypts the payload.
-// Returns number of plaintext bytes written to dst.
-// Wire-compatible with older clients/servers that always set the padding bit.
+// obfsUnwrapPacket strips the RTP header+extension, removes padding, and
+// decrypts the payload. Returns number of plaintext bytes written to dst.
 func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if len(key) != wrapKeyLen {
 		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
 	}
-	if len(wire) < 13 { // 12 header + at least 1 byte
+	if len(wire) < rtpHeaderLenLegacy+1 { // minimum: bare 12-byte header + at least 1 byte
 		return 0, errors.New("obfs: packet too short")
 	}
 
 	// Validate RTP version
 	if (wire[0] >> 6) != 2 {
 		return 0, errors.New("obfs: not RTP v2")
+	}
+
+	// Header length is determined by the X bit (extension present) of the
+	// INCOMING packet, not by our own LegacyHeader config — this lets a
+	// single client transparently talk to both old (12-byte, no extension)
+	// and new (24-byte, with extension) servers without needing to know in
+	// advance which one it's receiving from.
+	headerLen := rtpHeaderLenLegacy
+	if wire[0]&0x10 != 0 { // X bit
+		headerLen = rtpHeaderLenFull
+	}
+	if len(wire) < headerLen+1 {
+		return 0, errors.New("obfs: packet too short for declared extension")
 	}
 
 	// Extract RTP fields for nonce
@@ -248,13 +234,13 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
 		padLen := int(wire[len(wire)-1])
-		if padLen == 0 || padLen > payloadEnd-12 {
+		if padLen == 0 || padLen > payloadEnd-headerLen {
 			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
 		}
 		payloadEnd -= padLen
 	}
 
-	ciphertextLen := payloadEnd - 12
+	ciphertextLen := payloadEnd - headerLen
 	if ciphertextLen <= chacha20poly1305.Overhead {
 		return 0, errors.New("obfs: no payload after stripping header/padding")
 	}
@@ -268,7 +254,7 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	plain, err := aead.Open(dst[:0], nonce, wire[12:payloadEnd], wire[:12])
+	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
 	}
@@ -281,7 +267,7 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 // obfsIsRTPPacket checks if a raw UDP packet looks like our obfuscated RTP.
 // Used by the server and client to reject non-obfuscated packets.
 func obfsIsRTPPacket(wire []byte) bool {
-	if len(wire) < 13 {
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return false
 	}
 	// RTP version must be 2

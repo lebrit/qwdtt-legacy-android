@@ -4,7 +4,6 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -18,7 +17,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,8 +72,27 @@ class TunnelService : Service() {
                         SettingsStore.awaitMigrations(appContext)
                         val basePeer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() } ?: store.peer.first()
                         val manualPortsEnabled = store.manualPortsEnabled.first()
+                        val connectionMode = SettingsStore.normalizeConnectionMode(
+                            intent.getStringExtra("connection_mode")?.takeIf { it.isNotEmpty() }
+                                ?: store.connectionMode.first()
+                        )
+                        val isRawTun = connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN
                         val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
-                        val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                        // Raw и так всегда без DTLS (инвариант архитектуры, не опция) — если этот
+                        // переключатель читать безусловно, сохранённое значение от классического
+                        // VPN-режима "утекает" в rawtun: лишний -notls в cmd и лишняя плашка
+                        // "[СЕТЬ] Транспорт: без DTLS" на экране логов при активном Raw.
+                        val noDtlsEnabled = !isRawTun && store.noDtlsEnabled.first()
+                        val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
+                        val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
+                        val effectiveServerPort = when {
+                            isRawTun -> serverRawPort
+                            noDtlsEnabled -> serverDirectPort
+                            else -> serverDtlsPort
+                        }
+                        val peerWithPort = if (basePeer.isBlank()) basePeer
+                            else if (isRawTun || noDtlsEnabled) PeerAddress.withPort(basePeer, effectiveServerPort)
+                            else PeerAddress.ensurePort(basePeer, effectiveServerPort)
                         val vkAnonPath = SettingsStore.normalizeVkAnonPath(
                             intent.getStringExtra("vk_anon_path")?.takeIf { it.isNotEmpty() }
                                 ?: store.vkAnonPath.first()
@@ -85,6 +102,10 @@ class TunnelService : Service() {
                         val obfsMode = SettingsStore.normalizeObfsMode(
                             intent.getStringExtra("obfs_mode")?.takeIf { it.isNotEmpty() }
                                 ?: store.obfsMode.first()
+                        )
+                        val socksPort = SettingsStore.normalizeSocksPort(
+                            intent.getIntExtra("socks_port", 0).takeIf { it > 0 }
+                                ?: store.socksPort.first()
                         )
                         
                         val params = TunnelParams(
@@ -102,6 +123,10 @@ class TunnelService : Service() {
                             vkAnonPath = vkAnonPath,
                             goDnsArg = goDnsArg,
                             obfsMode = obfsMode,
+                            connectionMode = connectionMode,
+                            socksPort = socksPort,
+                            noDtls = noDtlsEnabled,
+                            turnTcp = store.turnTcpEnabled.first(),
                             detailedLogs = store.detailedLogs.first()
                         )
                         launch(Dispatchers.Main) {
@@ -147,8 +172,20 @@ class TunnelService : Service() {
                 SettingsStore.awaitMigrations(appContext)
                 val basePeer = store.peer.first()
                 val manualPortsEnabled = store.manualPortsEnabled.first()
+                val connectionModeRestore = SettingsStore.normalizeConnectionMode(store.connectionMode.first())
+                val isRawTunRestore = connectionModeRestore == SettingsStore.CONNECTION_MODE_RAWTUN
                 val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
-                val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                val noDtlsEnabled = !isRawTunRestore && store.noDtlsEnabled.first()
+                val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
+                val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
+                val effectiveServerPort = when {
+                    isRawTunRestore -> serverRawPort
+                    noDtlsEnabled -> serverDirectPort
+                    else -> serverDtlsPort
+                }
+                val peerWithPort = if (basePeer.isBlank()) basePeer
+                    else if (isRawTunRestore || noDtlsEnabled) PeerAddress.withPort(basePeer, effectiveServerPort)
+                    else PeerAddress.ensurePort(basePeer, effectiveServerPort)
                 val params = TunnelParams(
                     peer = peerWithPort,
                     vkHashes = store.vkHashes.first(),
@@ -163,6 +200,10 @@ class TunnelService : Service() {
                     vkAnonPath = SettingsStore.normalizeVkAnonPath(store.vkAnonPath.first()),
                     goDnsArg = store.resolveGoDnsArg(),
                     obfsMode = SettingsStore.normalizeObfsMode(store.obfsMode.first()),
+                    connectionMode = SettingsStore.normalizeConnectionMode(store.connectionMode.first()),
+                    socksPort = SettingsStore.normalizeSocksPort(store.socksPort.first()),
+                    noDtls = noDtlsEnabled,
+                    turnTcp = store.turnTcpEnabled.first(),
                     detailedLogs = store.detailedLogs.first()
                 )
                 if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty()) {
@@ -185,7 +226,9 @@ class TunnelService : Service() {
     }
 
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false) {
-        wasOnWifi = isUnderlyingWifiActive()
+        // Учитываем и невалидированный Wi‑Fi: иначе через секунду VALIDATED
+        // выглядит как «переход на Wi‑Fi» и стоп по опции убивает ручной старт.
+        wasOnWifi = isUnderlyingWifiActive() || isUnderlyingWifiPresent()
         updateNotification("Подключение...")
         acquireWakeLock()
         acquireWifiLock()
@@ -296,6 +339,16 @@ class TunnelService : Service() {
         }
     }
 
+    /** Wi‑Fi уже всплыл, но ещё может быть без VALIDATED (момент перед стопом). */
+    private fun isUnderlyingWifiPresent(): Boolean {
+        val cm = connectivityManager ?: return false
+        return activeNetworks.any { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@any false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }
+
     private fun networkCapabilityFingerprint(caps: NetworkCapabilities): String {
         val transports = buildList {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
@@ -335,31 +388,32 @@ class TunnelService : Service() {
     }
     
     private fun handleNetworkChange() {
-        val now = System.currentTimeMillis()
-        if (now - lastNetworkChangeTime < 3000) return
-        lastNetworkChangeTime = now
-
         val nowOnWifi = isUnderlyingWifiActive()
+        val wifiPresent = isUnderlyingWifiPresent()
         val transitionedToWifi = nowOnWifi && !wasOnWifi
         wasOnWifi = nowOnWifi
 
-        // Только переход «не Wi‑Fi → валидированный Wi‑Fi».
-        // Старт уже на Wi‑Fi не гасим — иначе нельзя пользоваться VPN дома.
-        if (transitionedToWifi && TunnelManager.running.value && !isTunnelPaused) {
-            TunnelManager.scope.launch {
-                val stopOnWifi = SettingsStore(applicationContext).stopOnWifi.first()
-                if (stopOnWifi) {
-                    Log.d("TunnelService", "Подключились к Wi-Fi — отключаем туннель по настройке")
-                    TunnelManager.addNetworkLog("[СЕТЬ] Wi‑Fi: туннель отключён (опция «Отключать на Wi‑Fi»)")
-                    launch(Dispatchers.Main) { stopTunnel() }
-                    return@launch
-                }
-                restartTransportIfRunning()
+        TunnelManager.scope.launch {
+            val stopOnWifi = SettingsStore(applicationContext).stopOnWifi.first()
+            // Только переход на Wi‑Fi гасит туннель. Ручной старт уже на Wi‑Fi — ок.
+            if (stopOnWifi && transitionedToWifi && TunnelManager.running.value && !isTunnelPaused) {
+                Log.d("TunnelService", "Подключились к Wi‑Fi — отключаем туннель по настройке")
+                TunnelManager.addNetworkLog("[СЕТЬ] Wi‑Fi: туннель отключён (опция «Отключать на Wi‑Fi»)")
+                launch(Dispatchers.Main) { stopTunnel() }
+                return@launch
             }
-            return
-        }
+            // Wi‑Fi поднимается (ещё без VALIDATED) при включённой опции — не реконнектимся,
+            // иначе «Переподключение» съедает стоп debounce'ом на validated.
+            if (stopOnWifi && !nowOnWifi && wifiPresent && TunnelManager.running.value && !isTunnelPaused) {
+                Log.d("TunnelService", "Wi‑Fi поднимается — ждём VALIDATED, без переподключения")
+                return@launch
+            }
 
-        restartTransportIfRunning()
+            val now = System.currentTimeMillis()
+            if (now - lastNetworkChangeTime < 3000) return@launch
+            lastNetworkChangeTime = now
+            restartTransportIfRunning()
+        }
     }
 
     private fun restartTransportIfRunning() {
@@ -448,11 +502,19 @@ class TunnelService : Service() {
                             delay(2000)
                             continue
                         }
+                        // Старт ещё идёт (вход по аккаунту VK, DNS, капча…) — FGS нельзя убивать,
+                        // иначе Android снимает уведомление и усыпляет приложение.
+                        if (TunnelManager.isConnecting.value) {
+                            val connectingText = TunnelManager.stats.value.trim().ifEmpty { "Подключение..." }
+                            updateNotification(connectingText)
+                            delay(2000)
+                            continue
+                        }
                         // Туннель полностью остановлен (не на паузе) — убиваем сервис
                         stopSelf()
                         break
                     }
-                    if (TunnelManager.running.value && !isTunnelPaused) {
+                    if (TunnelManager.running.value && !isTunnelPaused && !TunnelManager.isSocksModeActive()) {
                         val helper = WireGuardHelper(applicationContext)
                         when (helper.watchdogState()) {
                             WireGuardHelper.WatchdogState.UP -> wasEverUp = true
@@ -486,6 +548,15 @@ class TunnelService : Service() {
     }
 
     private fun buildTunnelNotificationText(): String {
+        val socks = TunnelManager.activeSocksListenAddress()
+        if (socks != null) {
+            val statsText = TunnelManager.stats.value.trim()
+            return when {
+                statsText.isEmpty() || statsText == "Ожидание данных..." || statsText.startsWith("SOCKS") ->
+                    "SOCKS $socks"
+                else -> "$statsText · $socks"
+            }
+        }
         val statsText = TunnelManager.stats.value.trim()
         return when {
             statsText.isEmpty() -> "Туннель активен"
