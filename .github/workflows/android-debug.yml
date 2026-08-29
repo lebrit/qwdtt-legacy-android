@@ -2,7 +2,17 @@ name: Android debug APK
 
 on:
   push:
+    branches:
+      - develop
   pull_request:
+    branches:
+      - develop
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: android-debug-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -32,9 +42,6 @@ jobs:
             go.sum
             go_client/go.sum
 
-      - name: Build Linux server asset
-        run: go build -trimpath -o app/src/main/assets/server .
-
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
@@ -42,12 +49,12 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
 
       - name: Build debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: qwdtt-debug-apk-${{ github.sha }}
-          path: app/build/outputs/apk/debug/*.apk
+          name: app-arm64-v8a-debug
+          path: app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
           if-no-files-found: error
           retention-days: 14
